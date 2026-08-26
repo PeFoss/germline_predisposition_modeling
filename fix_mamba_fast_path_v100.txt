@@ -1,0 +1,301 @@
+Fixing the Hugging Face Mamba "fast path is not available" warning on V100 GPUs
+==================================================================================
+
+Environment used here
+---------------------
+Python environment:
+    /opt/conda/envs/femr-py311
+
+PyTorch:
+    torch 2.10.0+cu128
+
+GPU:
+    NVIDIA V100 (compute capability sm_70)
+
+Original warning
+----------------
+The fast path is not available because one of
+(selective_state_update, selective_scan_fn, causal_conv1d_fn,
+causal_conv1d_update, mamba_inner_fn) is None.
+Falling back to the sequential implementation of Mamba.
+
+The warning occurs because the optimized Mamba CUDA extensions are missing.
+You need:
+    1. mamba-ssm
+    2. causal-conv1d
+
+The V100 also requires CUDA code compiled for sm_70.
+
+
+STEP 1 — Install CUDA compiler + development libraries
+-------------------------------------------------------
+
+Use the full Conda executable path:
+
+/opt/conda/bin/conda install \
+  -p /opt/conda/envs/femr-py311 \
+  -c nvidia/label/cuda-12.8.1 \
+  cuda-nvcc \
+  cuda-libraries-dev \
+  cuda-nvtx \
+  cuda-cupti \
+  cuda-cudart-dev \
+  -y
+
+
+STEP 2 — Set CUDA environment variables
+---------------------------------------
+
+export CUDA_HOME=/opt/conda/envs/femr-py311
+export PATH=$CUDA_HOME/bin:$PATH
+
+export CUDA_INC_PATH=/opt/conda/envs/femr-py311/targets/x86_64-linux/include
+export CPATH=$CUDA_INC_PATH:$CPATH
+export CPLUS_INCLUDE_PATH=$CUDA_INC_PATH:$CPLUS_INCLUDE_PATH
+
+export LD_LIBRARY_PATH=/opt/conda/envs/femr-py311/targets/x86_64-linux/lib:$CUDA_HOME/lib:$CUDA_HOME/lib64:$LD_LIBRARY_PATH
+
+
+Verify nvcc:
+
+/opt/conda/envs/femr-py311/bin/nvcc --version
+
+
+Verify that the CUDA runtime headers exist:
+
+find /opt/conda/envs/femr-py311 -name cuda_runtime_api.h -print
+
+Expected location should look like:
+
+/opt/conda/envs/femr-py311/targets/x86_64-linux/include/cuda_runtime_api.h
+
+
+STEP 3 — Install build dependencies
+-----------------------------------
+
+/opt/conda/envs/femr-py311/bin/python -m pip install ninja einops
+
+
+STEP 4 — Clone the V100-compatible Mamba source
+-----------------------------------------------
+
+cd /tmp
+rm -rf mamba
+
+git clone \
+  --branch v1.2.0.post1 \
+  --depth 1 \
+  https://github.com/state-spaces/mamba.git
+
+cd /tmp/mamba
+
+
+STEP 5 — Restrict the Mamba build to V100 / sm_70
+--------------------------------------------------
+
+The older Mamba source supports sm_70, but its setup.py may also build sm_80
+and sm_90 kernels. On a V100, only sm_70 is needed.
+
+Patch setup.py:
+
+/opt/conda/envs/femr-py311/bin/python - <<'PY'
+from pathlib import Path
+
+p = Path("/tmp/mamba/setup.py")
+s = p.read_text()
+
+old = '''    cc_flag.append("-gencode")
+    cc_flag.append("arch=compute_70,code=sm_70")
+    cc_flag.append("-gencode")
+    cc_flag.append("arch=compute_80,code=sm_80")
+    if bare_metal_version >= Version("11.8"):
+        cc_flag.append("-gencode")
+        cc_flag.append("arch=compute_90,code=sm_90")
+'''
+
+new = '''    cc_flag.append("-gencode")
+    cc_flag.append("arch=compute_70,code=sm_70")
+'''
+
+if old not in s:
+    print("Expected architecture block was not found. Inspect setup.py manually.")
+else:
+    p.write_text(s.replace(old, new))
+    print("Patched setup.py to compile only sm_70.")
+PY
+
+
+Verify:
+
+grep -n "compute_" /tmp/mamba/setup.py
+
+
+STEP 6 — Test-build Mamba
+-------------------------
+
+cd /tmp/mamba
+rm -rf build
+
+export CUDA_HOME=/opt/conda/envs/femr-py311
+export PATH=$CUDA_HOME/bin:$PATH
+export CUDA_INC_PATH=/opt/conda/envs/femr-py311/targets/x86_64-linux/include
+export CPATH=$CUDA_INC_PATH:$CPATH
+export CPLUS_INCLUDE_PATH=$CUDA_INC_PATH:$CPLUS_INCLUDE_PATH
+export LD_LIBRARY_PATH=/opt/conda/envs/femr-py311/targets/x86_64-linux/lib:$CUDA_HOME/lib:$CUDA_HOME/lib64:$LD_LIBRARY_PATH
+
+MAMBA_FORCE_BUILD=TRUE \
+MAX_JOBS=1 \
+/opt/conda/envs/femr-py311/bin/python setup.py build_ext --inplace
+
+
+If compilation fails with:
+
+    fatal error: cuda_runtime_api.h: No such file or directory
+
+then CUDA headers are not visible to the compiler.
+
+Confirm:
+
+find /opt/conda/envs/femr-py311 -name cuda_runtime_api.h -print
+
+and make sure these variables are set:
+
+export CUDA_INC_PATH=/opt/conda/envs/femr-py311/targets/x86_64-linux/include
+export CPATH=$CUDA_INC_PATH:$CPATH
+export CPLUS_INCLUDE_PATH=$CUDA_INC_PATH:$CPLUS_INCLUDE_PATH
+
+
+STEP 7 — Install the compiled Mamba package
+-------------------------------------------
+
+cd /tmp/mamba
+
+MAMBA_FORCE_BUILD=TRUE \
+MAX_JOBS=1 \
+/opt/conda/envs/femr-py311/bin/python -m pip install . \
+  --no-build-isolation \
+  --no-cache-dir
+
+
+Verify Mamba:
+
+/opt/conda/envs/femr-py311/bin/python - <<'PY'
+import mamba_ssm
+from mamba_ssm.ops.selective_scan_interface import selective_scan_fn
+
+print("mamba_ssm:", mamba_ssm.__version__)
+print("selective_scan_fn:", selective_scan_fn)
+PY
+
+selective_scan_fn should NOT be None.
+
+
+STEP 8 — Install causal-conv1d
+------------------------------
+
+cd /tmp
+rm -rf causal-conv1d
+
+git clone https://github.com/Dao-AILab/causal-conv1d.git
+cd causal-conv1d
+git checkout v1.2.0
+
+
+Inspect the CUDA architectures:
+
+grep -n "compute_" setup.py
+
+
+If needed, modify setup.py so the build includes:
+
+    arch=compute_70,code=sm_70
+
+and remove architectures that are unnecessary for the V100.
+
+
+Use the same CUDA environment:
+
+export CUDA_HOME=/opt/conda/envs/femr-py311
+export PATH=$CUDA_HOME/bin:$PATH
+export CUDA_INC_PATH=/opt/conda/envs/femr-py311/targets/x86_64-linux/include
+export CPATH=$CUDA_INC_PATH:$CPATH
+export CPLUS_INCLUDE_PATH=$CUDA_INC_PATH:$CPLUS_INCLUDE_PATH
+export LD_LIBRARY_PATH=/opt/conda/envs/femr-py311/targets/x86_64-linux/lib:$CUDA_HOME/lib:$CUDA_HOME/lib64:$LD_LIBRARY_PATH
+
+
+Build/install:
+
+CAUSAL_CONV1D_FORCE_BUILD=TRUE \
+MAX_JOBS=1 \
+/opt/conda/envs/femr-py311/bin/python -m pip install . \
+  --no-build-isolation \
+  --no-cache-dir
+
+
+STEP 9 — Verify that Hugging Face Transformers sees the fast kernels
+--------------------------------------------------------------------
+
+/opt/conda/envs/femr-py311/bin/python - <<'PY'
+from transformers.models.mamba import modeling_mamba
+
+print("selective_scan_fn:", modeling_mamba.selective_scan_fn)
+print("selective_state_update:", modeling_mamba.selective_state_update)
+print("mamba_inner_fn:", modeling_mamba.mamba_inner_fn)
+print("causal_conv1d_fn:", modeling_mamba.causal_conv1d_fn)
+print("causal_conv1d_update:", modeling_mamba.causal_conv1d_update)
+PY
+
+
+The goal is for all five values to be non-None.
+
+If any are None, Transformers will still print:
+
+    The fast path is not available...
+    Falling back to the sequential implementation of Mamba.
+
+
+STEP 10 — Rerun training
+------------------------
+
+torchrun \
+  --standalone \
+  --nproc_per_node=2 \
+  train_multigpu.py
+
+
+You should no longer see the Mamba fast-path fallback warning.
+
+
+Important notes
+---------------
+
+1. The original CUDA OOM happened while Transformers was using Mamba's
+   sequential fallback implementation.
+
+2. Installing only nvcc is not enough. The CUDA development headers must also
+   be installed and visible to the compiler.
+
+3. The key missing header encountered during setup was:
+
+       cuda_runtime_api.h
+
+4. In this Conda environment, the headers were under:
+
+       /opt/conda/envs/femr-py311/targets/x86_64-linux/include
+
+   rather than directly under:
+
+       /opt/conda/envs/femr-py311/include
+
+5. PyTorch 2.10.0+cu128 did not have a matching prebuilt Mamba wheel for the
+   older V100-compatible Mamba release, so source compilation was required.
+
+6. V100 is sm_70. Make sure both CUDA extensions are actually compiled with
+   sm_70 support.
+
+7. The HTTP 404 seen during Mamba installation was only the setup script
+   failing to find a matching prebuilt wheel. It then attempted a source build.
+   The meaningful build error was the missing CUDA header, not the HTTP 404.
+
+8. Use MAX_JOBS=1 while debugging builds. It makes compiler errors easier
+   to read and reduces peak build RAM usage.

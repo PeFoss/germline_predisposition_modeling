@@ -1,0 +1,506 @@
+Fixing Hugging Face Mamba CUDA kernels on NVIDIA A100 (sm_80)
+================================================================
+
+Environment used here
+---------------------
+Python environment:
+    /opt/conda/envs/femr-py311
+
+PyTorch:
+    torch 2.10.0+cu128
+
+CUDA toolkit:
+    CUDA 12.8
+
+GPU:
+    NVIDIA A100-SXM4-40GB
+    compute capability: 8.0
+    CUDA architecture: sm_80
+
+Mamba packages used by this project:
+    mamba-ssm == 1.2.0.post1
+    causal-conv1d == 1.2.0
+
+Observed failure
+----------------
+Training reaches the first Mamba forward pass and fails inside:
+
+    selective_scan_cuda.fwd(...)
+
+with:
+
+    CUDA error: no kernel image is available for execution on the device
+
+This means the CUDA extension loaded successfully, but the installed binary
+may not contain a kernel compiled for the GPU architecture currently in use.
+
+In the A100 failure that motivated this file, inspection showed:
+
+    selective_scan_cuda:
+        sm_70
+
+    causal_conv1d_cuda:
+        sm_70
+        sm_80
+        sm_90
+
+Therefore:
+    - selective_scan_cuda was a V100-only build and had to be rebuilt.
+    - causal_conv1d_cuda already supported the A100 and did NOT need rebuilding.
+
+IMPORTANT
+---------
+The previous V100-specific fix intentionally patched Mamba to compile ONLY
+sm_70. Do not reuse that patched /tmp/mamba source tree on an A100.
+Always fresh-clone Mamba before rebuilding for sm_80.
+
+
+STEP 1 — Verify PyTorch, CUDA, and GPU architecture
+---------------------------------------------------
+
+python - <<'PY'
+import torch
+
+print("torch:", torch.__version__)
+print("CUDA:", torch.version.cuda)
+print("GPU:", torch.cuda.get_device_name(0))
+print("compute capability:", torch.cuda.get_device_capability(0))
+PY
+
+Expected on the current machine:
+
+    torch: 2.10.0+cu128
+    CUDA: 12.8
+    GPU: NVIDIA A100-SXM4-40GB
+    compute capability: (8, 0)
+
+A100 == sm_80.
+
+Verify nvcc:
+
+nvcc --version
+
+Expected CUDA toolkit line should indicate CUDA 12.8.
+
+
+STEP 2 — Verify that the Mamba CUDA extensions load
+---------------------------------------------------
+
+IMPORTANT: import torch BEFORE importing the CUDA extension modules.
+Otherwise direct import may fail with:
+
+    ImportError: libc10.so: cannot open shared object file
+
+Use:
+
+python - <<'PY'
+import torch
+import selective_scan_cuda
+import causal_conv1d_cuda
+
+print("selective_scan_cuda:")
+print(selective_scan_cuda.__file__)
+
+print("\ncausal_conv1d_cuda:")
+print(causal_conv1d_cuda.__file__)
+PY
+
+If this works, the shared libraries load. This alone does NOT prove that they
+contain sm_80 kernels.
+
+
+STEP 3 — Inspect the architectures compiled into the CUDA extensions
+--------------------------------------------------------------------
+
+The Conda environment may not have cuobjdump in $CUDA_HOME/bin. In this setup,
+Triton already provides a working cuobjdump at:
+
+    /opt/conda/envs/femr-py311/lib/python3.11/site-packages/triton/backends/nvidia/bin/cuobjdump
+
+Set:
+
+CUOBJDUMP=/opt/conda/envs/femr-py311/lib/python3.11/site-packages/triton/backends/nvidia/bin/cuobjdump
+
+Get the extension paths:
+
+SELECTIVE_SO=$(python - <<'PY'
+import torch
+import selective_scan_cuda
+print(selective_scan_cuda.__file__)
+PY
+)
+
+CONV_SO=$(python - <<'PY'
+import torch
+import causal_conv1d_cuda
+print(causal_conv1d_cuda.__file__)
+PY
+)
+
+Inspect architectures:
+
+echo "===== selective_scan_cuda ====="
+"$CUOBJDUMP" --list-elf "$SELECTIVE_SO" \
+    | grep -oE 'sm_[0-9]+' \
+    | sort -u
+
+echo
+echo "===== causal_conv1d_cuda ====="
+"$CUOBJDUMP" --list-elf "$CONV_SO" \
+    | grep -oE 'sm_[0-9]+' \
+    | sort -u
+
+For an A100, each CUDA extension that will execute must include:
+
+    sm_80
+
+Interpretation:
+
+    selective_scan_cuda -> sm_70 only
+        BROKEN for A100. Rebuild mamba-ssm.
+
+    causal_conv1d_cuda -> sm_70, sm_80, sm_90
+        GOOD for A100. Do not rebuild causal-conv1d.
+
+If BOTH extensions lack sm_80, rebuild both packages.
+
+
+STEP 4 — Set the CUDA build environment
+---------------------------------------
+
+export CUDA_HOME=/opt/conda/envs/femr-py311
+export PATH=$CUDA_HOME/bin:$PATH
+
+export CUDA_INC_PATH=$CUDA_HOME/targets/x86_64-linux/include
+export CPATH=$CUDA_INC_PATH:$CPATH
+export CPLUS_INCLUDE_PATH=$CUDA_INC_PATH:$CPLUS_INCLUDE_PATH
+
+export LD_LIBRARY_PATH=$CUDA_HOME/targets/x86_64-linux/lib:$CUDA_HOME/lib:$CUDA_HOME/lib64:$LD_LIBRARY_PATH
+
+Verify headers:
+
+find "$CUDA_HOME" -name cuda_runtime_api.h -print
+
+Expected location:
+
+    /opt/conda/envs/femr-py311/targets/x86_64-linux/include/cuda_runtime_api.h
+
+Install build dependencies if needed:
+
+python -m pip install ninja einops
+
+
+STEP 5 — Remove ONLY the incompatible Mamba build
+--------------------------------------------------
+
+If selective_scan_cuda lacks sm_80 but causal_conv1d_cuda already contains
+sm_80, remove only mamba-ssm:
+
+python -m pip uninstall -y mamba-ssm
+
+Delete any old patched source tree:
+
+rm -rf /tmp/mamba
+
+Do NOT uninstall causal-conv1d when its binary already contains sm_80.
+
+
+STEP 6 — Fresh-clone Mamba 1.2.0.post1
+--------------------------------------
+
+cd /tmp
+
+git clone \
+    --branch v1.2.0.post1 \
+    --depth 1 \
+    https://github.com/state-spaces/mamba.git
+
+cd /tmp/mamba
+
+Inspect architecture flags before changing anything:
+
+grep -n "compute_" setup.py
+
+The fresh source should include an sm_80 build target.
+
+
+STEP 7 — Restrict this build to A100 / sm_80
+--------------------------------------------
+
+For this A100-only environment, compile only sm_80. This avoids accidentally
+reinstalling the old V100-only sm_70 build and reduces unnecessary compilation.
+
+python - <<'PY'
+from pathlib import Path
+
+p = Path("/tmp/mamba/setup.py")
+s = p.read_text()
+
+old = '''    cc_flag.append("-gencode")
+    cc_flag.append("arch=compute_70,code=sm_70")
+    cc_flag.append("-gencode")
+    cc_flag.append("arch=compute_80,code=sm_80")
+    if bare_metal_version >= Version("11.8"):
+        cc_flag.append("-gencode")
+        cc_flag.append("arch=compute_90,code=sm_90")
+'''
+
+new = '''    cc_flag.append("-gencode")
+    cc_flag.append("arch=compute_80,code=sm_80")
+'''
+
+if old not in s:
+    raise RuntimeError(
+        "Expected architecture block not found. "
+        "Run: grep -n 'compute_' /tmp/mamba/setup.py"
+    )
+
+p.write_text(s.replace(old, new))
+print("Patched Mamba build for A100 / sm_80 only.")
+PY
+
+Verify:
+
+grep -n "compute_" /tmp/mamba/setup.py
+
+The architecture block should now contain only:
+
+    arch=compute_80,code=sm_80
+
+
+STEP 8 — Build Mamba from source
+--------------------------------
+
+cd /tmp/mamba
+rm -rf build
+rm -f selective_scan_cuda*.so
+
+export CUDA_HOME=/opt/conda/envs/femr-py311
+export PATH=$CUDA_HOME/bin:$PATH
+export CUDA_INC_PATH=$CUDA_HOME/targets/x86_64-linux/include
+export CPATH=$CUDA_INC_PATH:$CPATH
+export CPLUS_INCLUDE_PATH=$CUDA_INC_PATH:$CPLUS_INCLUDE_PATH
+export LD_LIBRARY_PATH=$CUDA_HOME/targets/x86_64-linux/lib:$CUDA_HOME/lib:$CUDA_HOME/lib64:$LD_LIBRARY_PATH
+
+Test-build:
+
+MAMBA_FORCE_BUILD=TRUE \
+MAX_JOBS=1 \
+python setup.py build_ext --inplace
+
+If compilation fails with:
+
+    fatal error: cuda_runtime_api.h: No such file or directory
+
+then the CUDA development headers are not visible. Recheck:
+
+    find "$CUDA_HOME" -name cuda_runtime_api.h -print
+
+and the CUDA_INC_PATH / CPATH / CPLUS_INCLUDE_PATH variables above.
+
+
+STEP 9 — Install the rebuilt Mamba package
+------------------------------------------
+
+cd /tmp/mamba
+
+MAMBA_FORCE_BUILD=TRUE \
+MAX_JOBS=1 \
+python -m pip install . \
+    --no-build-isolation \
+    --no-cache-dir
+
+Verify the installed package loads:
+
+python - <<'PY'
+import torch
+import mamba_ssm
+import selective_scan_cuda
+from mamba_ssm.ops.selective_scan_interface import selective_scan_fn
+
+print("mamba_ssm:", mamba_ssm.__version__)
+print("selective_scan_cuda:", selective_scan_cuda.__file__)
+print("selective_scan_fn:", selective_scan_fn)
+PY
+
+selective_scan_fn should be non-None.
+
+
+STEP 10 — Verify the REBUILT selective_scan binary contains sm_80
+-----------------------------------------------------------------
+
+CUOBJDUMP=/opt/conda/envs/femr-py311/lib/python3.11/site-packages/triton/backends/nvidia/bin/cuobjdump
+
+SELECTIVE_SO=$(python - <<'PY'
+import torch
+import selective_scan_cuda
+print(selective_scan_cuda.__file__)
+PY
+)
+
+"$CUOBJDUMP" --list-elf "$SELECTIVE_SO" \
+    | grep -oE 'sm_[0-9]+' \
+    | sort -u
+
+Expected:
+
+    sm_80
+
+If this still shows only sm_70, the wrong binary is still installed or the
+wrong source tree was built. Do not rerun training until this reports sm_80.
+
+
+STEP 11 — Verify Hugging Face Transformers sees all fast-path functions
+------------------------------------------------------------------------
+
+python - <<'PY'
+import torch
+from transformers.models.mamba import modeling_mamba
+
+print("GPU:", torch.cuda.get_device_name(0))
+print("compute capability:", torch.cuda.get_device_capability(0))
+
+print("selective_scan_fn:      ", modeling_mamba.selective_scan_fn)
+print("selective_state_update: ", modeling_mamba.selective_state_update)
+print("mamba_inner_fn:         ", modeling_mamba.mamba_inner_fn)
+print("causal_conv1d_fn:       ", modeling_mamba.causal_conv1d_fn)
+print("causal_conv1d_update:   ", modeling_mamba.causal_conv1d_update)
+PY
+
+All five values should be non-None.
+
+IMPORTANT:
+Non-None only proves that Transformers imported the functions. Architecture
+inspection with cuobjdump is still required because an sm_70-only extension
+can import successfully on an A100 and then fail when the CUDA kernel executes.
+
+
+STEP 12 — Optional direct Mamba CUDA smoke test
+-----------------------------------------------
+
+Before launching a long DDP run, test one short forward pass:
+
+python - <<'PY'
+import torch
+from transformers import AutoModelForCausalLM
+
+MODEL_NAME = "StanfordShahLab/mamba-tiny-4096-clmbr"
+
+print("GPU:", torch.cuda.get_device_name(0))
+print("CC:", torch.cuda.get_device_capability(0))
+
+model = AutoModelForCausalLM.from_pretrained(
+    MODEL_NAME,
+    trust_remote_code=True,
+).cuda()
+
+x = torch.randint(
+    0,
+    model.config.vocab_size,
+    (1, 32),
+    device="cuda",
+)
+
+with torch.no_grad():
+    out = model(input_ids=x)
+
+print("Mamba CUDA forward succeeded")
+print(out.logits.shape)
+PY
+
+If this succeeds, selective_scan_cuda can execute on the A100.
+
+
+STEP 13 — Rerun training
+------------------------
+
+From the project directory:
+
+cd /home/jupyter/repos/germline-predisposition-modeling
+
+torchrun \
+    --standalone \
+    --nproc_per_node=2 \
+    train_multigpu.py
+
+Adjust --nproc_per_node to the number of GPUs you actually want to use.
+
+
+OPTIONAL — Rebuild causal-conv1d ONLY if it lacks sm_80
+-------------------------------------------------------
+
+Skip this entire section when cuobjdump already reports sm_80 for
+causal_conv1d_cuda.
+
+If causal_conv1d_cuda also lacks sm_80:
+
+python -m pip uninstall -y causal-conv1d
+rm -rf /tmp/causal-conv1d
+
+cd /tmp
+git clone https://github.com/Dao-AILab/causal-conv1d.git
+cd causal-conv1d
+git checkout v1.2.0
+
+Inspect architecture flags:
+
+grep -n "compute_" setup.py
+
+Make sure the build includes:
+
+    arch=compute_80,code=sm_80
+
+Then build/install using the same CUDA environment:
+
+export CUDA_HOME=/opt/conda/envs/femr-py311
+export PATH=$CUDA_HOME/bin:$PATH
+export CUDA_INC_PATH=$CUDA_HOME/targets/x86_64-linux/include
+export CPATH=$CUDA_INC_PATH:$CPATH
+export CPLUS_INCLUDE_PATH=$CUDA_INC_PATH:$CPLUS_INCLUDE_PATH
+export LD_LIBRARY_PATH=$CUDA_HOME/targets/x86_64-linux/lib:$CUDA_HOME/lib:$CUDA_HOME/lib64:$LD_LIBRARY_PATH
+
+CAUSAL_CONV1D_FORCE_BUILD=TRUE \
+MAX_JOBS=1 \
+python -m pip install . \
+    --no-build-isolation \
+    --no-cache-dir
+
+Re-run STEP 3 afterward and confirm causal_conv1d_cuda includes sm_80.
+
+
+Important notes
+---------------
+
+1. A100 == sm_80. V100 == sm_70. A CUDA extension compiled only for sm_70 can
+   import successfully but fail at execution on an A100 with:
+
+       CUDA error: no kernel image is available for execution on the device
+
+2. In the current failure, selective_scan_cuda was sm_70-only while
+   causal_conv1d_cuda already contained sm_80. Rebuilding only mamba-ssm was
+   therefore the correct minimal fix.
+
+3. Import torch before importing selective_scan_cuda or causal_conv1d_cuda in
+   standalone diagnostic scripts. Otherwise the extension may fail to locate
+   PyTorch libraries such as libc10.so.
+
+4. The Triton installation bundled a usable cuobjdump even though
+   /opt/conda/envs/femr-py311/bin/cuobjdump did not exist.
+
+5. Installing nvcc alone is not enough for source builds. CUDA development
+   headers must be installed and visible to the compiler.
+
+6. In this Conda environment, CUDA headers are under:
+
+       /opt/conda/envs/femr-py311/targets/x86_64-linux/include
+
+7. Use MAX_JOBS=1 while debugging source builds. It reduces peak build RAM and
+   makes compiler errors easier to read.
+
+8. Do not trust only the Hugging Face fast-path non-None check. It verifies
+   imports, not whether the binary contains a kernel for the active GPU.
+
+9. Always inspect the installed .so with cuobjdump after rebuilding.
+
+10. Do not reuse a source tree previously patched for a different GPU
+    architecture. Fresh-clone before switching between V100 and A100 machines.

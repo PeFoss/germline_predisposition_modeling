@@ -7,9 +7,12 @@ import numpy as np
 import pandas as pd
 import torch
 
-torch.backends.cuda.enable_flash_sdp(False)
+torch.set_float32_matmul_precision("high")
+
+# Let PyTorch choose the best SDPA backend
+torch.backends.cuda.enable_flash_sdp(True)
 torch.backends.cuda.enable_mem_efficient_sdp(True)
-torch.backends.cuda.enable_math_sdp(False)
+torch.backends.cuda.enable_math_sdp(True)
 
 import meds_reader
 import femr
@@ -56,6 +59,11 @@ SURVEY_PATH = (
     "survey_data/survey_filt.parquet"
 )
 
+CANCER_PATIENTS_PATH = (
+    "/home/jupyter/workspace/data_bucket/"
+    "survey_data/cancer_subjects.parquet"
+)
+
 OUTPUT_DIR = "/home/jupyter/saved_model"
 
 EHR_MODEL_NAME = (
@@ -63,12 +71,14 @@ EHR_MODEL_NAME = (
 )
 
 SURVEY_MODEL_NAME = (
-    "jinaai/jina-embeddings-v2-small-en"
+    "Simonlee711/Clinical_ModernBERT"
 )
 
 NUM_GENES = 73
 
-XAI_LAYERS = [7, 15, 23]
+XAI_LAYERS = [23]
+
+MIN_EHR_TOKENS = 10
 
 
 # ============================================================
@@ -79,17 +89,39 @@ def meds_subject_to_hf_events(subject):
 
     patient_events = []
 
-    for meds_event in subject.events:
+    demographic_code_map = {
+        # Gender
+        "PPI/GenderIdentity_Woman": "Gender/F",
+        "PPI/GenderIdentity_Man": "Gender/M",
 
+        # Race
+        "PPI/WhatRaceEthnicity_Asian": "Race/2",
+        "PPI/WhatRaceEthnicity_Black": "Race/3",
+        "PPI/WhatRaceEthnicity_White": "Race/5",
+    }
+
+    allowed_tables = {
+        "condition",
+        "measurement",
+        "procedure",
+        'person'
+    }
+
+    for meds_event in subject.events:
         properties = dict(meds_event)
 
-        numeric_value = properties.get(
-            "numeric_value"
-        )
+        original_code = str(meds_event.code)
+        table = properties.get("table")
 
-        text_value = properties.get(
-            "text_value"
-        )
+        # Keep explicit demographics OR events from the 3 desired tables
+        if (
+            original_code not in demographic_code_map
+            and table not in allowed_tables
+        ):
+            continue
+
+        numeric_value = properties.get("numeric_value")
+        text_value = properties.get("text_value")
 
         value = (
             numeric_value
@@ -97,21 +129,22 @@ def meds_subject_to_hf_events(subject):
             else text_value
         )
 
+        translated_code = demographic_code_map.get(
+            original_code,
+            original_code,
+        )
+
         event = Event(
-            code=str(meds_event.code),
+            code=translated_code,
             value=value,
             unit=properties.get("unit"),
             start=meds_event.time,
             end=properties.get("end"),
-            omop_table=properties.get(
-                "omop_table"
-            ),
         )
 
         patient_events.append(event)
 
     return patient_events
-
 
 # ============================================================
 # DATASET
@@ -176,9 +209,10 @@ class PatientEHRSurveyDataset(
         )
 
         survey_text = (
-            self.survey_data[
-                subject_id
-            ]
+            self.survey_data.get(
+                subject_id,
+                "No survey",
+            )
         )
 
         label = (
@@ -228,14 +262,6 @@ class PatientBatchCollator:
                 "return_tensors": "pt",
             }
 
-            if self.max_ehr_tokens is not None:
-                tokenizer_kwargs.update(
-                    {
-                        "truncation": True,
-                        "max_length": self.max_ehr_tokens,
-                    }
-                )
-
             encoded = self.ehr_tokenizer(
                 [
                     feature[
@@ -250,6 +276,32 @@ class PatientBatchCollator:
                     "input_ids"
                 ].squeeze(0)
             )
+
+            # Keep early-life/demographic context while prioritizing
+            # the most recent EHR history when truncation is required.
+            if (
+                self.max_ehr_tokens is not None
+                and len(ids) > self.max_ehr_tokens
+            ):
+                keep_first = min(
+                    200,
+                    self.max_ehr_tokens,
+                )
+
+                keep_last = (
+                    self.max_ehr_tokens
+                    - keep_first
+                )
+
+                if keep_last > 0:
+                    ids = torch.cat(
+                        [
+                            ids[:keep_first],
+                            ids[-keep_last:],
+                        ]
+                    )
+                else:
+                    ids = ids[:keep_first]
 
             ehr_sequences.append(
                 ids
@@ -318,7 +370,7 @@ class PatientBatchCollator:
                 survey_texts,
                 padding=True,
                 truncation=True,
-                max_length=2000,
+                max_length=1024,
                 return_tensors="pt",
             )
         )
@@ -484,183 +536,101 @@ def make_label(x):
 # METRICS
 # ============================================================
 
-def compute_metrics(
-    eval_pred,
-):
+def compute_metrics(eval_pred):
 
-    predictions = (
-        eval_pred.predictions
-    )
+    predictions = eval_pred.predictions
+    labels = np.asarray(eval_pred.label_ids)
 
-    labels = np.asarray(
-        eval_pred.label_ids
-    )
-
-    # Robust to model outputs containing
-    # additional tensors.
-    if isinstance(
-        predictions,
-        (tuple, list),
-    ):
-
-        logits = (
-            predictions[0]
-        )
-
+    # Hugging Face may return additional model outputs
+    if isinstance(predictions, (tuple, list)):
+        logits = predictions[0]
     else:
-
         logits = predictions
 
-    logits = np.asarray(
-        logits
-    )
+    logits = np.asarray(logits)
 
-    probs = (
-        1.0
-        /
-        (
-            1.0
-            +
-            np.exp(
-                -logits
-            )
-        )
-    )
+    # Ensure logits are [N, outputs]
+    if logits.ndim == 1:
+        logits = logits[:, None]
 
     # ========================================================
     # OVERALL
     # ========================================================
 
     overall_labels = (
-        labels[:, 0]
+        labels if labels.ndim == 1
+        else labels[:, 0]
     )
 
-    overall_probs = (
-        probs[:, 0]
-    )
+    overall_logits = logits[:, 0]
 
-    if (
-        np.unique(
-            overall_labels
-        ).size == 2
-    ):
-
-        overall_roc_auc = (
-            roc_auc_score(
-                overall_labels,
-                overall_probs,
-            )
+    if np.unique(overall_labels).size == 2:
+        overall_roc_auc = roc_auc_score(
+            overall_labels,
+            overall_logits,
         )
-
     else:
+        overall_roc_auc = np.nan
 
-        overall_roc_auc = (
-            np.nan
+    if np.any(overall_labels == 1):
+        overall_pr_auc = average_precision_score(
+            overall_labels,
+            overall_logits,
         )
-
-    if np.any(
-        overall_labels == 1
-    ):
-
-        overall_pr_auc = (
-            average_precision_score(
-                overall_labels,
-                overall_probs,
-            )
-        )
-
     else:
+        overall_pr_auc = np.nan
 
-        overall_pr_auc = (
-            np.nan
-        )
-
-    # ========================================================
-    # GENES
-    # ========================================================
-
-    gene_labels = (
-        labels[:, 1:]
-    )
-
-    gene_probs = (
-        probs[:, 1:]
-    )
-
-    gene_roc_aucs = []
-
-    gene_pr_aucs = []
-
-    for i in range(
-        gene_labels.shape[1]
-    ):
-
-        y_true = (
-            gene_labels[:, i]
-        )
-
-        y_prob = (
-            gene_probs[:, i]
-        )
-
-        if (
-            np.unique(
-                y_true
-            ).size == 2
-        ):
-
-            gene_roc_aucs.append(
-                roc_auc_score(
-                    y_true,
-                    y_prob,
-                )
-            )
-
-        if np.any(
-            y_true == 1
-        ):
-
-            gene_pr_aucs.append(
-                average_precision_score(
-                    y_true,
-                    y_prob,
-                )
-            )
-
-    gene_macro_roc_auc = (
-        float(
-            np.mean(
-                gene_roc_aucs
-            )
-        )
-        if gene_roc_aucs
-        else np.nan
-    )
-
-    gene_macro_pr_auc = (
-        float(
-            np.mean(
-                gene_pr_aucs
-            )
-        )
-        if gene_pr_aucs
-        else np.nan
-    )
-
-    return {
-        "overall_roc_auc":
-            overall_roc_auc,
-
-        "overall_pr_auc":
-            overall_pr_auc,
-
-        "gene_macro_roc_auc":
-            gene_macro_roc_auc,
-
-        "gene_macro_pr_auc":
-            gene_macro_pr_auc,
+    metrics = {
+        "overall_roc_auc": overall_roc_auc,
+        "overall_pr_auc": overall_pr_auc,
     }
 
+    # ========================================================
+    # GENES — only if model actually predicts them
+    # ========================================================
+
+    if logits.shape[1] > 1:
+
+        gene_labels = labels[:, 1:]
+        gene_logits = logits[:, 1:]
+
+        gene_roc_aucs = []
+        gene_pr_aucs = []
+
+        for i in range(gene_logits.shape[1]):
+
+            y_true = gene_labels[:, i]
+            y_score = gene_logits[:, i]
+
+            if np.unique(y_true).size == 2:
+                gene_roc_aucs.append(
+                    roc_auc_score(
+                        y_true,
+                        y_score,
+                    )
+                )
+
+            if np.any(y_true == 1):
+                gene_pr_aucs.append(
+                    average_precision_score(
+                        y_true,
+                        y_score,
+                    )
+                )
+
+        metrics["gene_macro_roc_auc"] = (
+            float(np.mean(gene_roc_aucs))
+            if gene_roc_aucs
+            else np.nan
+        )
+
+        metrics["gene_macro_pr_auc"] = (
+            float(np.mean(gene_pr_aucs))
+            if gene_pr_aucs
+            else np.nan
+        )
+
+    return metrics
 
 # ============================================================
 # MODEL / TOKENIZER LOADING + LORA
@@ -696,21 +666,23 @@ def load_models_and_tokenizers():
         load_in_4bit=True,
         bnb_4bit_quant_type="nf4",
         bnb_4bit_use_double_quant=True,
-        bnb_4bit_compute_dtype=torch.float16,
+        bnb_4bit_compute_dtype=torch.bfloat16,
     )
     
     tokenizer_surv = (
         AutoTokenizer.from_pretrained(
             SURVEY_MODEL_NAME,
-            trust_remote_code=True,
         )
     )
 
+    # Truncate long survey sequences from the left so the
+    # most recent/rightmost survey tokens are preserved.
+    tokenizer_surv.truncation_side = "right"
+
     model_surv = AutoModel.from_pretrained(
         SURVEY_MODEL_NAME,
-        trust_remote_code=True,
-        torch_dtype=torch.float16,
-        quantization_config=bnb_config,
+        torch_dtype=torch.bfloat16,
+        # quantization_config=bnb_config,
     )
     
     # model_surv.gradient_checkpointing_enable(
@@ -727,16 +699,27 @@ def load_models_and_tokenizers():
         r=16,
         lora_alpha=32,
         target_modules=[
-            "in_proj"
+            "in_proj",
+            'out_proj',
+            'x_proj',
+            'dt_proj',
         ],
+        
+        # Fully fine-tune the actual Mamba convolution
+        modules_to_save=[
+            "conv1d",
+            'norm',
+            'norm_f'
+        ],
+
         lora_dropout=0.05,
         bias="none",
     )
 
-    model = get_peft_model(
-        model,
-        ehr_config,
-    )
+    # model = get_peft_model(
+    #     model,
+    #     ehr_config,
+    # )
 
     # ========================================================
     # SURVEY LORA
@@ -749,20 +732,24 @@ def load_models_and_tokenizers():
             "dense",
             "query",
             "key",
-            'value',
-            'Wo',
-            'gated_layers'
+            "value",
         ],
+
+        modules_to_save=[
+            "layernorm",
+            'LayerNorm'
+        ],
+
         lora_dropout=0.05,
         bias="none",
     )
 
-    model_surv = (
-        get_peft_model(
-            model_surv,
-            survey_config,
-        )
-    )
+    # model_surv = (
+    #     get_peft_model(
+    #         model_surv,
+    #         survey_config,
+    #     )
+    # )
 
     return (
         model_surv,
@@ -854,6 +841,9 @@ def main():
         .to_dict()
     )
 
+    cancer_patients = pd.read_parquet(CANCER_PATIENTS_PATH)
+    cancer_subjects = cancer_patients.person_id
+
     if rank == 0:
 
         print(
@@ -897,11 +887,121 @@ def main():
         in subject_ids
     }
 
+    cancer_subject_set = {
+        int(x)
+        for x
+        in cancer_subjects
+    }
+
     total_subjects = sorted(
-        survey_subject_set
+        cancer_subject_set
         &
         meds_subject_set
     )
+
+    pos_patients = len(set(entries_v9.s.values) & set(total_subjects)) / len(total_subjects)
+
+    print("Positive prevalence = ", pos_patients)
+
+    # positive_ids = sorted(set(total_subjects) & set(entries_v9["s"].astype(int)))
+    # negative_ids = sorted(set(total_subjects) - set(positive_ids))
+    # total_subjects = sorted(positive_ids + np.random.default_rng(42).choice(negative_ids, len(positive_ids), replace=False).tolist())
+
+    # ========================================================
+    # DROP SUBJECTS WITH < MIN_EHR_TOKENS EHR TOKENS
+    #
+    # Use the same filtered EHR events and the same CLMBR
+    # tokenizer used during training, so this threshold is on
+    # actual model input tokens rather than raw MEDS events.
+    # ========================================================
+
+    ehr_length_tokenizer = (
+        CLMBRTokenizer
+        .from_pretrained(
+            EHR_MODEL_NAME
+        )
+    )
+
+    n_before_token_filter = len(
+        total_subjects
+    )
+
+    # filtered_subjects = []
+
+    # for i, subject_id in enumerate(
+    #     total_subjects,
+    #     start=1,
+    # ):
+
+    #     subject = (
+    #         database[
+    #             subject_id
+    #         ]
+    #     )
+
+    #     ehr_events = (
+    #         meds_subject_to_hf_events(
+    #             subject
+    #         )
+    #     )
+
+    #     encoded = (
+    #         ehr_length_tokenizer(
+    #             [
+    #                 ehr_events
+    #             ],
+    #             add_special_tokens=True,
+    #             return_tensors="pt",
+    #         )
+    #     )
+
+    #     n_ehr_tokens = int(
+    #         encoded[
+    #             "input_ids"
+    #         ].shape[1]
+    #     )
+
+    #     if n_ehr_tokens >= MIN_EHR_TOKENS:
+
+    #         filtered_subjects.append(
+    #             subject_id
+    #         )
+
+    #     if (
+    #         rank == 0
+    #         and i % 1000 == 0
+    #     ):
+
+    #         print(
+    #             "Checked EHR token lengths: "
+    #             f"{i:,}/"
+    #             f"{n_before_token_filter:,}",
+    #             flush=True,
+    #         )
+
+    # total_subjects = (
+    #     filtered_subjects
+    # )
+
+    # del filtered_subjects
+    del ehr_length_tokenizer
+
+    gc.collect()
+
+    if rank == 0:
+
+        print(
+            "Dropped subjects with < "
+            f"{MIN_EHR_TOKENS} EHR tokens: "
+            f"{n_before_token_filter - len(total_subjects):,}",
+            flush=True,
+        )
+
+        print(
+            "Subjects remaining after EHR token filter: "
+            f"{len(total_subjects):,}",
+            flush=True,
+        )
 
     if rank == 0:
 
@@ -1021,6 +1121,7 @@ def main():
     del subject_ids
     del survey_subject_set
     del meds_subject_set
+    del cancer_subject_set
 
     gc.collect()
 
@@ -1092,14 +1193,14 @@ def main():
 
     pos_weight = np.full(
         NUM_GENES,
-        3000,
+        1500,
         dtype=np.float32,
     )
 
     pos_weight = np.insert(
         pos_weight,
         0,
-        50,
+        14,
     )
 
     model_pipeline = (
@@ -1115,6 +1216,8 @@ def main():
             pos_weight=list(
                 pos_weight
             ),
+            predict_genes=False,
+            survey_only=False,
         )
     )
 
@@ -1130,7 +1233,7 @@ def main():
             survey_tokenizer=
                 tokenizer_surv,
 
-            max_ehr_tokens=4096,
+            max_ehr_tokens=2048,
         )
     )
 
@@ -1141,33 +1244,47 @@ def main():
     training_config = (
         TrainingArguments(
 
+            save_safetensors=False,
+
             output_dir=
                 OUTPUT_DIR,
 
             num_train_epochs=
-                10,
+                20,
+
+            learning_rate=
+                7e-4,
 
             lr_scheduler_type=
-                "constant_with_warmup",
+                "cosine",
 
-            warmup_steps=
-                20,
+            max_grad_norm=0.0,
+
+            # warmup_steps=
+            #     200,
+
+            # num_stable_steps=
+            #     1000,
+
+            # num_decay_steps=
+            #     2000,
 
             optim=
                 "adamw_torch_fused",
 
-            fp16=True,
-            bf16=False,
+            fp16=False,
+            bf16=True,
+            tf32=True,
 
             # ================================================
             # PER GPU UNDER DDP
             # ================================================
 
             per_device_train_batch_size=
-                3,
+                6,
             
             per_device_eval_batch_size=
-                3,
+                6,
 
             # ================================================
             # REQUIRED BECAUSE TOKENIZATION HAPPENS
@@ -1182,10 +1299,10 @@ def main():
             # DUPLICATING DATASET STATE.
             # ================================================        
             dataloader_num_workers=
-                4,
+                2,
             
             dataloader_prefetch_factor=
-                5,
+                2,
             
             dataloader_persistent_workers=
                 True,

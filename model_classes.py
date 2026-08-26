@@ -21,7 +21,7 @@ class SurveyCrossAttention(nn.Module):
         survey_dim: int,
         num_heads: int = 8,
         dropout: float = 0.1,
-        cross_attn_scale_init: float = 0.1,
+        cross_attn_scale_init: float = 0.0,
     ):
         super().__init__()
 
@@ -248,59 +248,81 @@ class GermLinePredModel(nn.Module):
         attn_heads=8,
         dropout=0.1,
         pos_weight=None,
+        predict_genes=False,
+        survey_only=False,
     ):
         super().__init__()
 
         self.xai_layers = list(xai_layers)
         self.num_selected_layers = num_selected_layers
         self.num_genes = num_genes
+        self.predict_genes = predict_genes
+        self.survey_only = survey_only
 
         self.survey_model = survey_model
-        self.ehr_model = ehr_model
 
-        ehr_dim = self.ehr_model.config.hidden_size
         survey_dim = self.survey_model.config.hidden_size
 
         # PeftModel.base_model keeps the LoRA-wrapped base model.
         self.survey_encoder = self.survey_model.base_model
 
-        self.ehr_embeddings = (
-            self.ehr_model.backbone.embeddings
-        )
+        if self.survey_only:
+            # Do not register or use the EHR model in survey-only mode.
+            self.ehr_model = None
+            classifier_dim = survey_dim
 
-        self.final_norm = (
-            self.ehr_model.backbone.norm_f
-        )
+        else:
+            self.ehr_model = ehr_model
+            ehr_dim = self.ehr_model.config.hidden_size
 
-        original_layers = list(
-            self.ehr_model.backbone.layers
-        )
+            self.ehr_embeddings = (
+                self.ehr_model.backbone.embeddings
+            )
 
-        self.layers = nn.ModuleList(
-                        [
-                            SurveyMambaBlock(
-                                mamba_block=layer,
-                                ehr_dim=ehr_dim,
-                                survey_dim=survey_dim,
-                                num_heads=attn_heads,
-                                dropout=dropout,
-                                use_cross_attn=((layer_idx + 1) % 6 == 0),
-                            )
-                            for layer_idx, layer in enumerate(original_layers)
-                        ]
+            self.final_norm = (
+                self.ehr_model.backbone.norm_f
+            )
+
+            original_layers = list(
+                self.ehr_model.backbone.layers
+            )
+
+            self.layers = nn.ModuleList(
+                [
+                    SurveyMambaBlock(
+                        mamba_block=layer,
+                        ehr_dim=ehr_dim,
+                        survey_dim=survey_dim,
+                        num_heads=attn_heads,
+                        dropout=dropout,
+                        use_cross_attn=((layer_idx + 1) % 50 == 0),
                     )
+                    for layer_idx, layer in enumerate(original_layers)
+                ]
+            )
 
+            classifier_dim = ehr_dim
+
+        # Overall germline predisposition prediction
         self.prediction_head = nn.Linear(
-            ehr_dim,
+            classifier_dim,
             1,
         )
 
-        self.gene_pred_layer = GeneHeadLayer(
-            hidden_dim=ehr_dim,
-            num_selected_layers=num_selected_layers,
-            num_genes=num_genes,
-            gene_embedding_dim=gene_embedding_dim,
-        )
+        # Individual gene predictions are optional
+        if self.predict_genes:
+            self.gene_pred_layer = GeneHeadLayer(
+                hidden_dim=classifier_dim,
+                num_selected_layers=(
+                    1
+                    if self.survey_only
+                    else num_selected_layers
+                ),
+                num_genes=num_genes,
+                gene_embedding_dim=gene_embedding_dim,
+            )
+        else:
+            self.gene_pred_layer = None
 
         if pos_weight is not None:
             self.register_buffer(
@@ -313,89 +335,34 @@ class GermLinePredModel(nn.Module):
         else:
             self.pos_weight = None
 
-    def compress_survey(
-        self,
-        survey_hidden_states,
-        survey_attention_mask,
-        target_length=128,
-    ):
-        """
-        Compress survey sequence from [B, L, D] to [B, target_length, D]
-        using adaptive average pooling over valid (non-padding) tokens.
-        """
-    
-        batch_size, _, hidden_dim = survey_hidden_states.shape
-    
-        compressed_states = []
-        compressed_masks = []
-    
-        for i in range(batch_size):
-    
-            valid_length = int(
-                survey_attention_mask[i].sum().item()
-            )
-    
-            x = survey_hidden_states[
-                i,
-                :valid_length,
-                :
-            ]
-    
-            if valid_length > target_length:
-    
-                # [L, D] -> [1, D, L]
-                x = x.transpose(0, 1).unsqueeze(0)
-    
-                x = F.adaptive_avg_pool1d(
-                    x,
-                    target_length,
-                )
-    
-                # [1, D, target_length]
-                # -> [target_length, D]
-                x = x.squeeze(0).transpose(0, 1)
-    
-                mask = torch.ones(
-                    target_length,
-                    dtype=survey_attention_mask.dtype,
-                    device=survey_attention_mask.device,
-                )
-    
-            else:
-    
-                padding_length = (
-                    target_length - valid_length
-                )
-    
-                x = F.pad(
-                    x,
-                    (0, 0, 0, padding_length),
-                )
-    
-                mask = torch.cat(
-                    [
-                        torch.ones(
-                            valid_length,
-                            dtype=survey_attention_mask.dtype,
-                            device=survey_attention_mask.device,
-                        ),
-                        torch.zeros(
-                            padding_length,
-                            dtype=survey_attention_mask.dtype,
-                            device=survey_attention_mask.device,
-                        ),
-                    ]
-                )
-    
-            compressed_states.append(x)
-            compressed_masks.append(mask)
-    
-        return (
-            torch.stack(compressed_states),
-            torch.stack(compressed_masks),
-        )
 
-        
+    def auc_pairwise_loss(self, logits, labels):
+        """
+        Differentiable surrogate for maximizing ROC-AUC.
+    
+        Encourages every positive patient to have a higher
+        logit than every negative patient.
+        """
+    
+        logits = logits.view(-1)
+        labels = labels.view(-1)
+    
+        pos_logits = logits[labels == 1]
+        neg_logits = logits[labels == 0]
+    
+        if len(pos_logits) == 0 or len(neg_logits) == 0:
+            return logits.sum() * 0.0
+    
+        # [N_pos, N_neg]
+        differences = (
+            pos_logits[:, None]
+            - neg_logits[None, :]
+        )
+    
+        return torch.nn.functional.softplus(
+            -differences
+        ).mean()
+    
     def forward(
         self,
         ehr_input_ids,
@@ -405,14 +372,22 @@ class GermLinePredModel(nn.Module):
         labels=None,
     ):
         if not hasattr(self, "_printed_shapes"):
-            print(
-                "EHR shape:",
-                ehr_input_ids.shape,
-                "| Survey shape:",
-                survey_input_ids.shape,
-                flush=True,
-            )
+            if self.survey_only:
+                print(
+                    "Survey-only mode | Survey shape:",
+                    survey_input_ids.shape,
+                    flush=True,
+                )
+            else:
+                print(
+                    "EHR shape:",
+                    ehr_input_ids.shape,
+                    "| Survey shape:",
+                    survey_input_ids.shape,
+                    flush=True,
+                )
             self._printed_shapes = True
+
         # =========================================
         # Survey encoder
         # =========================================
@@ -426,97 +401,127 @@ class GermLinePredModel(nn.Module):
             survey_outputs.last_hidden_state
         )
 
-        # survey_hidden_states, survey_attention_mask = (
-        #     self.compress_survey(
-        #             survey_hidden_states,
-        #             survey_attention_mask,
-        #             target_length=128,
-        #     )
-        # )
-
-        # =========================================
-        # EHR embeddings
-        # =========================================
-        hidden_states = self.ehr_embeddings(
-            ehr_input_ids
-        )
-
-        # Last valid event for each patient.
-        patient_lengths = (
-            ehr_attention_mask.long().sum(dim=1)
-        )
-
-        final_event_indices = patient_lengths - 1
-
-        batch_indices = torch.arange(
-            hidden_states.shape[0],
-            device=hidden_states.device,
-        )
-
-        # =========================================
-        # Mamba layers + survey cross-attention
-        # =========================================
-        selected_embeddings = []
-
-        for layer_idx, layer in enumerate(self.layers):
-            hidden_states = layer(
-                hidden_states=hidden_states,
-                survey_hidden_states=survey_hidden_states,
-                ehr_attention_mask=ehr_attention_mask,
-                survey_attention_mask=survey_attention_mask,
+        if self.survey_only:
+            # =========================================
+            # Survey-only patient embedding
+            # =========================================
+            survey_mask = (
+                survey_attention_mask
+                .unsqueeze(-1)
+                .to(survey_hidden_states.dtype)
             )
 
-            if layer_idx in self.xai_layers:
-                layer_embedding = hidden_states[
-                    batch_indices,
-                    final_event_indices,
-                ]
+            patient_embedding = (
+                (
+                    survey_hidden_states
+                    * survey_mask
+                ).sum(dim=1)
+                / survey_mask.sum(dim=1).clamp(min=1.0)
+            )
 
-                selected_embeddings.append(
-                    layer_embedding
+            selected_embeddings = (
+                [patient_embedding]
+                if self.predict_genes
+                else []
+            )
+
+        else:
+            # =========================================
+            # EHR embeddings
+            # =========================================
+            hidden_states = self.ehr_embeddings(
+                ehr_input_ids
+            )
+
+            patient_lengths = (
+                ehr_attention_mask.long().sum(dim=1)
+            )
+
+            final_event_indices = patient_lengths - 1
+
+            batch_indices = torch.arange(
+                hidden_states.shape[0],
+                device=hidden_states.device,
+            )
+
+            # =========================================
+            # Mamba layers + survey cross-attention
+            # =========================================
+            selected_embeddings = []
+
+            for layer_idx, layer in enumerate(self.layers):
+                hidden_states = layer(
+                    hidden_states=hidden_states,
+                    survey_hidden_states=survey_hidden_states,
+                    ehr_attention_mask=ehr_attention_mask,
+                    survey_attention_mask=survey_attention_mask,
                 )
 
-        # =========================================
-        # Final Mamba normalization
-        # =========================================
-        hidden_states = self.final_norm(
-            hidden_states
-        )
+                # Only collect these if the gene head needs them
+                if (
+                    self.predict_genes
+                    and layer_idx in self.xai_layers
+                ):
+                    layer_embedding = hidden_states[
+                        batch_indices,
+                        final_event_indices,
+                    ]
 
-        patient_embedding = hidden_states[
-            batch_indices,
-            final_event_indices,
-        ]
+                    selected_embeddings.append(
+                        layer_embedding
+                    )
 
-        final_layer_idx = len(self.layers) - 1
-
-        if final_layer_idx in self.xai_layers:
-            xai_idx = self.xai_layers.index(
-                final_layer_idx
+            # =========================================
+            # Final Mamba normalization
+            # =========================================
+            hidden_states = self.final_norm(
+                hidden_states
             )
 
-            selected_embeddings[
-                xai_idx
-            ] = patient_embedding
+            patient_embedding = hidden_states[
+                batch_indices,
+                final_event_indices,
+            ]
+
+            final_layer_idx = len(self.layers) - 1
+
+            if (
+                self.predict_genes
+                and final_layer_idx in self.xai_layers
+            ):
+                xai_idx = self.xai_layers.index(
+                    final_layer_idx
+                )
+
+                selected_embeddings[
+                    xai_idx
+                ] = patient_embedding
 
         # =========================================
-        # Predictions
+        # Overall prediction
         # =========================================
         overall_logit = self.prediction_head(
             patient_embedding
         )
 
-        gene_logits = self.gene_pred_layer(
-            selected_embeddings
-        )
+        # =========================================
+        # Optional individual gene predictions
+        # =========================================
+        if self.predict_genes:
+            gene_logits = self.gene_pred_layer(
+                selected_embeddings
+            )
 
-        logits = torch.cat(
-            (
-                overall_logit,
-                gene_logits,
-            ),
-            dim=1,
-        )
+            logits = torch.cat(
+                (
+                    overall_logit,
+                    gene_logits,
+                ),
+                dim=1,
+            )
+        else:
+            gene_logits = None
+            logits = overall_logit
 
         # =========================================
         # Loss
@@ -528,7 +533,14 @@ class GermLinePredModel(nn.Module):
         if labels is not None:
             labels = labels.float()
 
-            overall_labels = labels[:, 0]
+            # Allow either:
+            # [B, 1 + num_genes] when predict_genes=True
+            # or [B] / [B, 1] when predict_genes=False
+            if labels.ndim == 1:
+                overall_labels = labels
+            else:
+                overall_labels = labels[:, 0]
+
             overall_logits_flat = overall_logit.squeeze(-1)
 
             if self.pos_weight is not None:
@@ -536,29 +548,42 @@ class GermLinePredModel(nn.Module):
             else:
                 overall_pos_weight = None
 
-            overall_loss = F.binary_cross_entropy_with_logits(
+            overall_bce = F.binary_cross_entropy_with_logits(
                 overall_logits_flat,
                 overall_labels,
                 pos_weight=overall_pos_weight,
             )
+            
+            overall_auc_loss = self.auc_pairwise_loss(
+                overall_logits_flat,
+                overall_labels,
+            )
+            
+            overall_loss = (
+                overall_bce
+            )
 
-            gene_labels = labels[:, 1:]
+            if self.predict_genes:
+                gene_labels = labels[:, 1:]
 
-            if self.pos_weight is not None:
-                gene_pos_weight = self.pos_weight[1:]
+                if self.pos_weight is not None:
+                    gene_pos_weight = self.pos_weight[1:]
+                else:
+                    gene_pos_weight = None
+
+                gene_loss = F.binary_cross_entropy_with_logits(
+                    gene_logits,
+                    gene_labels,
+                    pos_weight=gene_pos_weight,
+                )
+
+                loss = (
+                    overall_loss
+                    + gene_loss
+                )
+
             else:
-                gene_pos_weight = None
-
-            gene_loss = F.binary_cross_entropy_with_logits(
-                gene_logits,
-                gene_labels,
-                pos_weight=gene_pos_weight,
-            )
-
-            loss = (
-                0.5 * overall_loss
-                + 0.5 * gene_loss
-            )
+                loss = overall_loss
 
         return {
             "loss": loss,
