@@ -122,10 +122,15 @@ EVAL_BATCH_SIZE = 16
 
 NUM_EPOCHS = 50
 
+# Fixed held-out cohort used only to report non-cancer generalization after
+# every epoch.  It does not contribute gradients or model selection.
+NON_CANCER_VAL_SIZE = 5_000
+NON_CANCER_VAL_SPLIT_SEED = 173
+
 # Set False for a strictly EHR-only experiment. In that mode the script does
 # not load survey records/tokenizer/backbone, does not create survey soft
 # tokens, and pools only the final EHR hidden states for classification.
-USE_SURVEY = False
+USE_SURVEY = True
 
 # Build batches in the main process. Each batch can contain a large, variable-
 # sized MedRep tensor, so multiprocessing DataLoader workers can exhaust the
@@ -181,8 +186,8 @@ MLP_DROPOUT = 0.1
 ALLOWED_TABLES = {
     "drug_exposure",
     "condition",
-    "measurement",
-    "procedure",
+    # "measurement",
+    # "procedure",
     "person",
 }
 
@@ -847,8 +852,8 @@ def meds_subject_to_patient_string(
                 prefixed_person_events.append(prefixed_event)
             continue
 
-        # if table not in ALLOWED_TABLES:
-        #     continue
+        if table not in ALLOWED_TABLES:
+            continue
 
         vocabulary_id, source_code = (
             extract_vocab_and_source_code(
@@ -2009,14 +2014,6 @@ def main():
             + (" with survey_filt.parquet." if USE_SURVEY else ".")
         )
 
-    if USE_SURVEY:
-        survey_df = survey_df[
-            survey_df["person_id"].isin(total_subjects)
-        ].copy()
-        survey_text_by_subject = (
-            survey_df.set_index("person_id")["llm_event_text"].to_dict()
-        )
-
     if rank == 0:
         print(
             f"Cancer subjects with {'EHR and survey' if USE_SURVEY else 'EHR'} data: "
@@ -2033,6 +2030,18 @@ def main():
     )
     entries_v9["s"] = entries_v9["s"].astype(int)
 
+    non_cancer_subjects = sorted(
+        meds_subject_set - cancer_subject_set
+    )
+    if USE_SURVEY:
+        non_cancer_subjects = sorted(
+            set(non_cancer_subjects) & survey_subject_set
+        )
+
+    all_evaluation_subjects = sorted(
+        set(total_subjects) | set(non_cancer_subjects)
+    )
+
     positive_subjects = set(
         entries_v9["s"].values
     ) & set(total_subjects)
@@ -2048,7 +2057,7 @@ def main():
         )
 
     labels_df = (
-        pd.DataFrame({"s": total_subjects})
+        pd.DataFrame({"s": all_evaluation_subjects})
         .merge(
             entries_v9,
             how="left",
@@ -2064,6 +2073,42 @@ def main():
         int(row.s): float(np.sum(row.label) > 0)
         for row in labels_df.itertuples(index=False)
     }
+
+    if len(non_cancer_subjects) < NON_CANCER_VAL_SIZE:
+        raise RuntimeError(
+            "Not enough eligible non-cancer subjects for the requested "
+            f"{NON_CANCER_VAL_SIZE:,}-patient validation cohort; found "
+            f"{len(non_cancer_subjects):,}."
+        )
+
+    non_cancer_val_ids, _ = train_test_split(
+        non_cancer_subjects,
+        train_size=NON_CANCER_VAL_SIZE,
+        random_state=NON_CANCER_VAL_SPLIT_SEED,
+        stratify=[labels[x] for x in non_cancer_subjects],
+    )
+
+    if USE_SURVEY:
+        survey_evaluation_subjects = (
+            set(total_subjects) | set(non_cancer_val_ids)
+        )
+        survey_text_by_subject = (
+            survey_df[
+                survey_df["person_id"].isin(
+                    survey_evaluation_subjects
+                )
+            ]
+            .set_index("person_id")["llm_event_text"]
+            .to_dict()
+        )
+        missing_survey_text = (
+            survey_evaluation_subjects - set(survey_text_by_subject)
+        )
+        if missing_survey_text:
+            raise RuntimeError(
+                "Survey text is missing for "
+                f"{len(missing_survey_text):,} selected subjects."
+            )
 
     del entries_v9
     del labels_df
@@ -2093,6 +2138,12 @@ def main():
             f"Train: {len(train_ids):,} | "
             f"Val: {len(val_ids):,} | "
             f"Test: {len(test_ids):,}",
+            flush=True,
+        )
+        print(
+            "Non-cancer validation: "
+            f"{len(non_cancer_val_ids):,} patients | prevalence="
+            f"{np.mean([labels[x] for x in non_cancer_val_ids]):.6f}",
             flush=True,
         )
 
@@ -2333,6 +2384,15 @@ def main():
         use_survey=USE_SURVEY,
     )
 
+    non_cancer_val_dataset = EHRSurveyDataset(
+        database,
+        non_cancer_val_ids,
+        survey_text_by_subject,
+        labels,
+        medrep_lookup,
+        use_survey=USE_SURVEY,
+    )
+
     collator = EHRSurveyCollator(
         ehr_tokenizer=ehr_tokenizer,
         survey_tokenizer=survey_tokenizer,
@@ -2363,6 +2423,15 @@ def main():
 
     test_loader = DataLoader(
         test_dataset,
+        batch_size=EVAL_BATCH_SIZE,
+        shuffle=False,
+        num_workers=DATALOADER_NUM_WORKERS,
+        collate_fn=collator,
+        pin_memory=torch.cuda.is_available(),
+    )
+
+    non_cancer_val_loader = DataLoader(
+        non_cancer_val_dataset,
         batch_size=EVAL_BATCH_SIZE,
         shuffle=False,
         num_workers=DATALOADER_NUM_WORKERS,
@@ -2609,13 +2678,21 @@ def main():
             loader=val_loader,
             device=device,
         )
+        non_cancer_val_metrics = evaluate_model(
+            model=model,
+            loader=non_cancer_val_loader,
+            device=device,
+        )
 
         print(
             f"Epoch {epoch}/{NUM_EPOCHS} | "
             f"train_loss={train_loss:.6f} | "
             f"val_loss={val_metrics['loss']:.6f} | "
             f"val_roc_auc={val_metrics['roc_auc']:.6f} | "
-            f"val_pr_auc={val_metrics['pr_auc']:.6f}",
+            f"val_pr_auc={val_metrics['pr_auc']:.6f} | "
+            f"non_cancer_val_loss={non_cancer_val_metrics['loss']:.6f} | "
+            f"non_cancer_val_roc_auc={non_cancer_val_metrics['roc_auc']:.6f} | "
+            f"non_cancer_val_pr_auc={non_cancer_val_metrics['pr_auc']:.6f}",
             flush=True,
         )
 
