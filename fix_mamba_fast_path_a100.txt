@@ -504,3 +504,117 @@ Important notes
 
 10. Do not reuse a source tree previously patched for a different GPU
     architecture. Fresh-clone before switching between V100 and A100 machines.
+
+=========================================
+
+FULL COMMAND
+
+=========================================
+
+conda activate femr-py311
+
+bash <<'BASH'
+set -euo pipefail
+
+export CUDA_HOME=/opt/conda/envs/femr-py311
+export PATH="$CUDA_HOME/bin:$PATH"
+export CUDA_INC_PATH="$CUDA_HOME/targets/x86_64-linux/include"
+export CPATH="$CUDA_INC_PATH:${CPATH:-}"
+export CPLUS_INCLUDE_PATH="$CUDA_INC_PATH:${CPLUS_INCLUDE_PATH:-}"
+export LD_LIBRARY_PATH="$CUDA_HOME/targets/x86_64-linux/lib:$CUDA_HOME/lib:$CUDA_HOME/lib64:${LD_LIBRARY_PATH:-}"
+export TORCH_CUDA_ARCH_LIST="8.0"
+
+python -m pip install ninja einops
+
+# 1. Build causal-conv1d for the A100.
+python -m pip uninstall -y causal-conv1d
+rm -rf /tmp/causal-conv1d
+
+git clone --branch v1.2.0 --depth 1 \
+  https://github.com/Dao-AILab/causal-conv1d.git \
+  /tmp/causal-conv1d
+
+cd /tmp/causal-conv1d
+
+CAUSAL_CONV1D_FORCE_BUILD=TRUE MAX_JOBS=1 \
+  python -m pip install . --no-build-isolation --no-cache-dir
+
+# 2. Build mamba-ssm for the A100.
+python -m pip uninstall -y mamba-ssm
+rm -rf /tmp/mamba
+
+git clone --branch v1.2.0.post1 --depth 1 \
+  https://github.com/state-spaces/mamba.git \
+  /tmp/mamba
+
+python - <<'PY'
+from pathlib import Path
+
+path = Path("/tmp/mamba/setup.py")
+text = path.read_text()
+
+old = '''    cc_flag.append("-gencode")
+    cc_flag.append("arch=compute_70,code=sm_70")
+    cc_flag.append("-gencode")
+    cc_flag.append("arch=compute_80,code=sm_80")
+    if bare_metal_version >= Version("11.8"):
+        cc_flag.append("-gencode")
+        cc_flag.append("arch=compute_90,code=sm_90")
+'''
+
+new = '''    cc_flag.append("-gencode")
+    cc_flag.append("arch=compute_80,code=sm_80")
+'''
+
+if old not in text:
+    raise RuntimeError("Expected CUDA architecture block not found in /tmp/mamba/setup.py")
+
+path.write_text(text.replace(old, new))
+PY
+
+cd /tmp/mamba
+
+MAMBA_FORCE_BUILD=TRUE MAX_JOBS=1 \
+  python -m pip install . --no-build-isolation --no-cache-dir
+
+# 3. Verify the compiled extensions and Transformers fast path.
+python - <<'PY'
+import torch
+import selective_scan_cuda
+import causal_conv1d_cuda
+from transformers.models.mamba import modeling_mamba
+
+print("GPU:", torch.cuda.get_device_name(0))
+print("Compute capability:", torch.cuda.get_device_capability(0))
+print("selective_scan_cuda:", selective_scan_cuda.__file__)
+print("causal_conv1d_cuda:", causal_conv1d_cuda.__file__)
+print("selective_scan_fn:", modeling_mamba.selective_scan_fn)
+print("mamba_inner_fn:", modeling_mamba.mamba_inner_fn)
+print("causal_conv1d_fn:", modeling_mamba.causal_conv1d_fn)
+
+assert modeling_mamba.selective_scan_fn is not None
+assert modeling_mamba.mamba_inner_fn is not None
+assert modeling_mamba.causal_conv1d_fn is not None
+PY
+
+# 4. Smoke-test the CUDA Mamba kernel.
+python - <<'PY'
+import torch
+from transformers import AutoModelForCausalLM
+
+model = AutoModelForCausalLM.from_pretrained(
+    "StanfordShahLab/mamba-tiny-1024-clmbr",
+).cuda().eval()
+
+x = torch.randint(0, model.config.vocab_size, (1, 32), device="cuda")
+
+with torch.no_grad():
+    output = model(input_ids=x)
+
+print("Fast Mamba CUDA forward succeeded:", output.logits.shape)
+PY
+
+# 5. Launch your training.
+cd /home/jupyter/repos/germline-predisposition-modeling
+python train_clmbr_attn.py
+BASH
