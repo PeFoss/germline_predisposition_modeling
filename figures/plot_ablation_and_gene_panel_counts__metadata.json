@@ -1,0 +1,15 @@
+{
+  "training_output_dir": "/home/jupyter/workspace/data_bucket/saved_models_final",
+  "comparison_csv": "/home/jupyter/workspace/data_bucket/saved_models_final/comparison_metrics.csv",
+  "gene_counts_csv": "/home/jupyter/workspace/data_bucket/saved_models_final/split_gene_counts.csv",
+  "split": "test",
+  "cohort": "cancer",
+  "lift_display_max": 2.0,
+  "ablation_metric_files": [
+    "ablation_roc_auc__test__cancer",
+    "ablation_pr_auc__test__cancer",
+    "ablation_pr_auc_lift__test__cancer"
+  ],
+  "gene_count_file": "gene_panel_patient_counts",
+  "capped_estimates_and_cis": "Shown at axis limit with arrows; original values retained in plotted-data CSVs."
+}
